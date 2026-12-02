@@ -11,7 +11,11 @@ final class ChatViewModel: ObservableObject {
     @Published var sessions: [ChatSessionItem] = []
     @Published var tasks: [TaskItem] = []
     @Published var activeSessionId = ""
-    @Published var showSidebar = true
+    @Published var showSidebar: Bool {
+        didSet {
+            UserDefaults.standard.set(showSidebar, forKey: Self.showSidebarKey)
+        }
+    }
     @Published var input = ""
     /// Full text of a large paste kept out of the TextField to avoid layout thrash.
     @Published var largePaste: String?
@@ -35,6 +39,7 @@ final class ChatViewModel: ObservableObject {
     private var statusPoll: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
     private static let sendTimeoutSeconds: Double = 180
+    private static let showSidebarKey = "PiyaShowSidebar"
 
     /// Text currently queued to send (large paste chip or normal input).
     var outgoingText: String {
@@ -77,6 +82,8 @@ final class ChatViewModel: ObservableObject {
     }
 
     init() {
+        self.showSidebar = UserDefaults.standard.object(forKey: Self.showSidebarKey) as? Bool ?? true
+
         speech.$isRecording
             .receive(on: RunLoop.main)
             .sink { [weak self] rec in
@@ -355,6 +362,14 @@ final class ChatViewModel: ObservableObject {
     static let welcome =
         "Hey! I'm Piya 👋\nAsk me anything — talk by voice, drop images/PDFs/audio, run commands, or queue work."
 
+    /// Sends a Decision Card choice without touching the composer, so a half-typed
+    /// draft, large paste, or staged attachments are not sent along or lost.
+    func sendChoice(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isSending, panel == .chat else { return }
+        submit(text: trimmed, attachments: [])
+    }
+
     func send() {
         if speech.isRecording {
             speech.stop()
@@ -367,6 +382,10 @@ final class ChatViewModel: ObservableObject {
         }
 
         clearComposer()
+        submit(text: text, attachments: attachments)
+    }
+
+    private func submit(text: String, attachments: [AttachmentItem]) {
         errorMessage = nil
         messages.append(ChatMessage(role: "user", text: text, attachments: attachments))
         persistSession()

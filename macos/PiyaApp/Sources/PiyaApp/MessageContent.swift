@@ -11,6 +11,8 @@ enum MessageSegment: Identifiable, Equatable {
     case math(String)
     /// Prose containing inline `\(…\)` math, rendered with KaTeX.
     case inlineMath(String)
+    /// ```decision / ```choice JSON block → native interactive Decision Card.
+    case decision(DecisionCard)
 
     var id: String {
         switch self {
@@ -28,6 +30,8 @@ enum MessageSegment: Identifiable, Equatable {
             return "x:\(src.utf16.count):\(src.prefix(32))"
         case .inlineMath(let src):
             return "i:\(src.utf16.count):\(src.prefix(32))"
+        case .decision(let card):
+            return "d:\(card.title):\(card.subtitle ?? ""):\(card.choices.map(\.label).joined(separator: "|"))"
         }
     }
 }
@@ -102,13 +106,17 @@ enum MessageMarkdown {
     }
 
     private static let mathLanguages: Set<String> = ["math", "latex", "tex", "katex"]
+    private static let decisionLanguages: Set<String> = ["decision", "choice"]
 
-    /// Complete fenced blocks: Mermaid and math get rendered; everything else stays code.
+    /// Complete fenced blocks: Mermaid, math, and decision cards get rendered; everything else stays code.
     private static func fencedSegment(language: String?, code: String) -> MessageSegment {
         let lang = language?.lowercased() ?? ""
         let body = code.trimmingCharacters(in: .whitespacesAndNewlines)
         if lang == "mermaid", !body.isEmpty { return .mermaid(body) }
         if mathLanguages.contains(lang), !body.isEmpty { return .math(body) }
+        if decisionLanguages.contains(lang), !body.isEmpty, let card = DecisionCard.parse(body) {
+            return .decision(card)
+        }
         return .code(language: language, code: code)
     }
 
@@ -252,11 +260,22 @@ struct MessageBubbleContent: View {
     let text: String
     var attachments: [AttachmentItem] = []
     let isUser: Bool
+    var canSelectDecision: Bool = false
+    var nextUserReply: String? = nil
+    var onSelectChoice: ((String) -> Void)? = nil
     @State private var expanded = false
     @AppStorage(ChatAppearance.sizeKey) private var fontSize: Double = ChatAppearance.defaultSize
     @AppStorage(ChatAppearance.styleKey) private var fontStyle: String = ChatFontStyle.system.rawValue
 
-    private var large: Bool { MessageMarkdown.isLarge(text) }
+    /// Long game/story turns must still render their Decision Card, so assistant
+    /// messages with a decision block skip the large-paste collapse (up to the rich-parse cap).
+    private var hasDecisionBlock: Bool {
+        !isUser
+            && MessageMarkdown.length(text) <= MessageMarkdown.richParseLimit * 2
+            && (text.contains("```decision") || text.contains("```choice"))
+    }
+
+    private var large: Bool { MessageMarkdown.isLarge(text) && !hasDecisionBlock }
     private var hasText: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
@@ -398,6 +417,13 @@ struct MessageBubbleContent: View {
                     RichWebBlock(kind: .math, source: source)
                 case .inlineMath(let source):
                     RichWebBlock(kind: .prose, source: source)
+                case .decision(let card):
+                    DecisionCardView(
+                        card: card,
+                        isInteractive: canSelectDecision,
+                        selectedReply: nextUserReply,
+                        onSelect: onSelectChoice
+                    )
                 }
             }
         }

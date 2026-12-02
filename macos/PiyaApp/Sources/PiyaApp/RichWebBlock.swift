@@ -25,6 +25,7 @@ struct RichWebBlock: View {
     @State private var height: CGFloat
     @State private var error: String?
     @State private var showSource = false
+    @State private var flowing = false
     @State private var copied = false
     @State private var hovering = false
 
@@ -49,6 +50,7 @@ struct RichWebBlock: View {
             fontSize: Double(ChatAppearance.clamped(fontSize)),
             cssFamily: ChatAppearance.style(fontStyle).cssFamily,
             dark: colorScheme == .dark,
+            flowing: flowing,
             height: $height,
             error: $error
         )
@@ -92,7 +94,21 @@ struct RichWebBlock: View {
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 8)
                 if error == nil {
-                    Button(showSource ? "Diagram" : "Source") { showSource.toggle() }
+                    if !showSource {
+                        Button {
+                            flowing.toggle()
+                        } label: {
+                            Label(flowing ? "Stop" : "Flow", systemImage: flowing ? "stop.fill" : "play.fill")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(flowing ? Color.accentColor : .secondary)
+                        .help(flowing ? "Stop flow animation" : "Animate diagram flow")
+                    }
+                    Button(showSource ? "Diagram" : "Source") {
+                        showSource.toggle()
+                        if showSource { flowing = false }
+                    }
                         .font(.caption2.weight(.semibold))
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
@@ -183,6 +199,7 @@ struct RichWebView: NSViewRepresentable {
     let fontSize: Double
     let cssFamily: String
     let dark: Bool
+    let flowing: Bool
     @Binding var height: CGFloat
     @Binding var error: String?
 
@@ -214,16 +231,23 @@ struct RichWebView: NSViewRepresentable {
         var parent: RichWebView
         private var loaded = false
         private var renderedKey: String?
+        private var appliedFlowing = false
 
         init(parent: RichWebView) { self.parent = parent }
 
         func renderIfNeeded(_ web: WKWebView) {
-            guard loaded, renderedKey != parent.renderKey else { return }
-            renderedKey = parent.renderKey
-            let args: [Any] = [parent.kind.rawValue, parent.source, parent.fontSize, parent.cssFamily]
-            guard let data = try? JSONSerialization.data(withJSONObject: args),
-                  let json = String(data: data, encoding: .utf8) else { return }
-            web.evaluateJavaScript("render.apply(null, \(json));", completionHandler: nil)
+            guard loaded else { return }
+            if renderedKey != parent.renderKey {
+                renderedKey = parent.renderKey
+                appliedFlowing = parent.flowing
+                let args: [Any] = [parent.kind.rawValue, parent.source, parent.fontSize, parent.cssFamily, parent.flowing]
+                guard let data = try? JSONSerialization.data(withJSONObject: args),
+                      let json = String(data: data, encoding: .utf8) else { return }
+                web.evaluateJavaScript("render.apply(null, \(json));", completionHandler: nil)
+            } else if parent.kind == .mermaid, appliedFlowing != parent.flowing {
+                appliedFlowing = parent.flowing
+                web.evaluateJavaScript("setFlow(\(parent.flowing ? "true" : "false"));", completionHandler: nil)
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -352,6 +376,48 @@ final class PiyaWebSchemeHandler: NSObject, WKURLSchemeHandler {
       #root.prose { white-space: pre-wrap; word-wrap: break-word; }
       #root.diagram { text-align: center; }
       #root.diagram svg { max-width: 100%; height: auto; }
+      #root.diagram g.node,
+      #root.diagram g.statediagram-state,
+      #root.diagram g.classGroup,
+      #root.diagram g.actor {
+        transition: opacity 180ms ease, filter 180ms ease;
+      }
+      #root.diagram svg:has(g.node:hover) g.node:not(:hover) { opacity: 0.58; }
+      #root.diagram g.node:hover,
+      #root.diagram g.statediagram-state:hover,
+      #root.diagram g.classGroup:hover,
+      #root.diagram g.actor:hover {
+        filter: drop-shadow(0 2px 6px rgba(10, 132, 255, 0.32));
+      }
+      @keyframes piya-flow-dash {
+        from { stroke-dashoffset: 26; }
+        to { stroke-dashoffset: 0; }
+      }
+      #root.diagram.flowing path.flowchart-link,
+      #root.diagram.flowing .edgePaths path,
+      #root.diagram.flowing .edgePath path,
+      #root.diagram.flowing path.transition,
+      #root.diagram.flowing path.relation,
+      #root.diagram.flowing line.messageLine0,
+      #root.diagram.flowing line.messageLine1,
+      #root.diagram.flowing path.messageLine0,
+      #root.diagram.flowing path.messageLine1 {
+        stroke-dasharray: 8 5 !important;
+        animation: piya-flow-dash 0.75s linear infinite;
+      }
+      #root.diagram.flowing svg:has(.piya-step-active) g.node:not(.piya-step-active),
+      #root.diagram.flowing svg:has(.piya-step-active) g.statediagram-state:not(.piya-step-active),
+      #root.diagram.flowing svg:has(.piya-step-active) g.classGroup:not(.piya-step-active),
+      #root.diagram.flowing svg:has(.piya-step-active) g.actor:not(.piya-step-active) {
+        opacity: 0.55;
+      }
+      #root.diagram.flowing .piya-step-active {
+        opacity: 1 !important;
+        filter: drop-shadow(0 0 8px rgba(10, 132, 255, 0.55));
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #root.diagram * { animation: none !important; transition: none !important; }
+      }
       #root.math { text-align: center; }
       .katex-display { margin: 2px 0; overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
       .katex { font-size: 1.1em; }
@@ -361,6 +427,10 @@ final class PiyaWebSchemeHandler: NSObject, WKURLSchemeHandler {
     <script src="katex/contrib/auto-render.min.js"></script>
     </head><body><div id="root"></div>
     <script>
+      const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+      let flowTimer = null;
+      let hasAnimatedOnce = false;
+      let desiredFlow = false;
       function post(msg) { window.webkit.messageHandlers.piya.postMessage(msg); }
       function report() {
         const h = document.getElementById('root').getBoundingClientRect().height;
@@ -377,7 +447,85 @@ final class PiyaWebSchemeHandler: NSObject, WKURLSchemeHandler {
           document.head.appendChild(s);
         });
       }
-      async function render(kind, source, size, family) {
+      function stopFlow() {
+        if (flowTimer) { clearInterval(flowTimer); flowTimer = null; }
+        const root = document.getElementById('root');
+        root.classList.remove('flowing');
+        root.querySelectorAll('.piya-step-active').forEach(el => el.classList.remove('piya-step-active'));
+      }
+      function setFlow(active) {
+        desiredFlow = !!active;
+        stopFlow();
+        if (!active) return;
+        const root = document.getElementById('root');
+        // Toggled before Mermaid finished rendering: render() applies desiredFlow when done.
+        if (!root.querySelector('svg')) return;
+        root.classList.add('flowing');
+        if (reducedMotion()) return;
+        const nodes = Array.from(root.querySelectorAll('g.node, g.statediagram-state, g.classGroup, g.actor'));
+        if (nodes.length < 2) return;
+        let idx = 0;
+        const highlight = () => {
+          nodes.forEach((n, i) => n.classList.toggle('piya-step-active', i === idx));
+          idx = (idx + 1) % nodes.length;
+        };
+        highlight();
+        flowTimer = setInterval(highlight, 650);
+      }
+      function animateEntrance(svg) {
+        if (!svg || hasAnimatedOnce || reducedMotion()) return;
+        hasAnimatedOnce = true;
+        const nodes = Array.from(svg.querySelectorAll('g.node, g.cluster, g.statediagram-state, g.classGroup, g.actor'));
+        const edges = Array.from(svg.querySelectorAll('path.flowchart-link, .edgePaths path, .edgePath path, path.transition, path.relation'));
+        const labels = Array.from(svg.querySelectorAll('.edgeLabel'));
+        const edgeMeta = [];
+        nodes.forEach((el, i) => {
+          const delay = Math.min(i * 35, 350);
+          el.style.opacity = '0';
+          el.style.transition = `opacity 260ms ease ${delay}ms`;
+        });
+        edges.forEach((el, i) => {
+          let len = 0;
+          try { len = el.getTotalLength(); } catch (_) { return; }
+          if (!len || !isFinite(len)) return;
+          const prevDash = el.style.strokeDasharray;
+          const prevOffset = el.style.strokeDashoffset;
+          const delay = Math.min(80 + i * 35, 400);
+          el.style.strokeDasharray = String(len);
+          el.style.strokeDashoffset = String(len);
+          el.style.transition = `stroke-dashoffset 380ms cubic-bezier(0.22, 1, 0.36, 1) ${delay}ms`;
+          edgeMeta.push({ el, prevDash, prevOffset, delay });
+        });
+        labels.forEach((el, i) => {
+          const delay = Math.min(180 + i * 30, 450);
+          el.style.opacity = '0';
+          el.style.transition = `opacity 220ms ease ${delay}ms`;
+        });
+        void svg.getBoundingClientRect();
+        requestAnimationFrame(() => {
+          nodes.forEach((el, i) => {
+            const delay = Math.min(i * 35, 350);
+            el.style.opacity = '1';
+            setTimeout(() => { el.style.opacity = ''; el.style.transition = ''; }, delay + 320);
+          });
+          edgeMeta.forEach(({ el, prevDash, prevOffset, delay }) => {
+            el.style.strokeDashoffset = '0';
+            setTimeout(() => {
+              el.style.strokeDasharray = prevDash;
+              el.style.strokeDashoffset = prevOffset;
+              el.style.transition = '';
+            }, delay + 440);
+          });
+          labels.forEach((el, i) => {
+            const delay = Math.min(180 + i * 30, 450);
+            el.style.opacity = '1';
+            setTimeout(() => { el.style.opacity = ''; el.style.transition = ''; }, delay + 280);
+          });
+        });
+      }
+      async function render(kind, source, size, family, flowing) {
+        desiredFlow = !!flowing;
+        stopFlow();
         document.body.style.setProperty('--size', size + 'px');
         document.body.style.setProperty('--family', family);
         const root = document.getElementById('root');
@@ -394,6 +542,13 @@ final class PiyaWebSchemeHandler: NSObject, WKURLSchemeHandler {
               root.innerHTML = svg;
             } finally {
               document.querySelectorAll('[id^="d' + id + '"]').forEach(n => n.remove());
+            }
+            const svgEl = root.querySelector('svg');
+            if (desiredFlow) {
+              hasAnimatedOnce = true;
+              setFlow(true);
+            } else {
+              animateEntrance(svgEl);
             }
           } else if (kind === 'math') {
             root.className = 'math';

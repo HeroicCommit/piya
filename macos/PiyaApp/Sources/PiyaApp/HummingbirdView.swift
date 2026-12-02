@@ -242,9 +242,20 @@ struct HummingbirdView: View {
                         .frame(height: 1)
                         .id(Self.scrollTopID)
                         .background(ScrollOffsetObserver(tracker: scrollJump))
-                    ForEach(model.messages) { msg in
-                        MessageRow(msg: msg)
-                            .id(msg.id)
+                    ForEach(Array(model.messages.enumerated()), id: \.element.id) { index, msg in
+                        let isLatest = index == model.messages.count - 1
+                        let nextReply: String? = {
+                            guard index + 1 < model.messages.count,
+                                  model.messages[index + 1].role == "user" else { return nil }
+                            return model.messages[index + 1].text
+                        }()
+                        MessageRow(
+                            msg: msg,
+                            canSelectDecision: isLatest && !model.isSending && msg.role != "user",
+                            nextUserReply: nextReply,
+                            onSelectChoice: { choice in model.sendChoice(choice) }
+                        )
+                        .id(msg.id)
                     }
                     if model.isSending {
                         HStack(spacing: 6) {
@@ -526,6 +537,9 @@ struct HummingbirdView: View {
 /// Hover/copy state stays here so the rest of Hummingbird is not invalidated.
 private struct MessageRow: View {
     let msg: ChatMessage
+    var canSelectDecision: Bool = false
+    var nextUserReply: String? = nil
+    var onSelectChoice: ((String) -> Void)? = nil
     @State private var hovering = false
     @State private var copied = false
 
@@ -536,7 +550,10 @@ private struct MessageRow: View {
             MessageBubbleContent(
                 text: msg.text,
                 attachments: msg.attachments,
-                isUser: isUser
+                isUser: isUser,
+                canSelectDecision: canSelectDecision,
+                nextUserReply: nextUserReply,
+                onSelectChoice: onSelectChoice
             )
                 .overlay(alignment: isUser ? .topLeading : .topTrailing) {
                     if hovering || copied {
