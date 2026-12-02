@@ -78,7 +78,10 @@ final class HummingbirdPanelController: NSObject, NSWindowDelegate {
         win.collectionBehavior = [.fullScreenPrimary, .managed]
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
-        win.isMovableByWindowBackground = true
+        // Use WindowServer-managed `NSWindow.performDrag(with:)` via `WindowDragArea`
+        // instead of `isMovableByWindowBackground`, which desyncs cursor position
+        // when dragging across displays with different scale factors.
+        win.isMovableByWindowBackground = false
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = true

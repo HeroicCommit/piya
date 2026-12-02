@@ -43,6 +43,7 @@ struct HummingbirdView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
+            .background(WindowDragArea())
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
@@ -146,6 +147,7 @@ struct HummingbirdView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+        .background(WindowDragArea())
     }
 
     private var panelSwitch: some View {
@@ -174,12 +176,12 @@ struct HummingbirdView: View {
     private var chatPanel: some View {
         VStack(spacing: 0) {
             messageList
-            Divider()
             composer
-            Text("Enter to send · ⌘V or drop files · 🎤 or hold ⌃⇧Space to talk")
+            Text("Enter to send · ⌘V or drop files · Hold ⌃⇧Space to talk")
                 .font(.caption2)
-                .foregroundStyle(.secondary)
-                .padding(.bottom, 8)
+                .foregroundStyle(.tertiary)
+                .padding(.top, 4)
+                .padding(.bottom, 10)
         }
         .overlay {
             if isDropTargeted {
@@ -335,12 +337,13 @@ struct HummingbirdView: View {
                 .padding(.leading, 4)
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Button(action: { model.openAttachmentPicker() }) {
-                    Image(systemName: "paperclip")
-                        .font(.body.weight(.semibold))
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 28)
+                        .frame(width: 28, height: 28)
+                        .background(Color.primary.opacity(0.06), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(model.isSending)
@@ -359,22 +362,27 @@ struct HummingbirdView: View {
                         onLargePaste: { model.attachPasteFromClipboard() },
                         onPasteAttachment: { model.pasteAttachmentFromClipboard() }
                     )
-                    .frame(height: 32)
+                    .frame(height: 28)
                     .onChange(of: model.input) { _, _ in
                         model.absorbLargeInputIfNeeded()
                     }
                 }
 
                 Button(action: { model.toggleVoiceDictation() }) {
-                    Image(systemName: model.isRecordingVoice ? "waveform.circle.fill" : "mic.fill")
-                        .font(model.isRecordingVoice ? .title2 : .body.weight(.semibold))
+                    Image(systemName: model.isRecordingVoice ? "waveform" : "mic.fill")
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(model.isRecordingVoice ? Color.red : Color.secondary)
-                        .frame(width: 26, height: 28)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            model.isRecordingVoice ? Color.red.opacity(0.15) : Color.clear,
+                            in: Circle()
+                        )
                 }
                 .buttonStyle(.plain)
                 .disabled(model.isSending)
                 .help(model.isRecordingVoice ? "Stop dictation" : "Dictate with Apple on-device speech (or hold ⌃⇧Space)")
 
+                let canSend = model.hasOutgoingContent && !model.isStagingAttachment
                 Button(action: {
                     if model.isSending {
                         model.stop()
@@ -382,16 +390,44 @@ struct HummingbirdView: View {
                         model.send()
                     }
                 }) {
-                    Image(systemName: model.isSending ? "stop.circle.fill" : "arrow.up.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(model.isSending ? Color.primary.opacity(0.85) : Color.accentColor)
+                    Image(systemName: model.isSending ? "stop.fill" : "arrow.up")
+                        .font(.system(size: model.isSending ? 11 : 13, weight: .bold))
+                        .foregroundStyle(
+                            model.isSending
+                                ? Color(nsColor: .windowBackgroundColor)
+                                : (canSend ? Color.white : Color.secondary.opacity(0.6))
+                        )
+                        .frame(width: 28, height: 28)
+                        .background(
+                            model.isSending
+                                ? Color.primary.opacity(0.88)
+                                : (canSend ? Color.accentColor : Color.primary.opacity(0.08)),
+                            in: Circle()
+                        )
                 }
                 .buttonStyle(.plain)
-                .disabled(!model.isSending && (!model.hasOutgoingContent || model.isStagingAttachment))
+                .disabled(!model.isSending && !canSend)
                 .help(model.isSending ? "Stop" : "Send")
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.primary.opacity(0.055))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(
+                        model.isRecordingVoice
+                            ? Color.red.opacity(0.5)
+                            : Color.primary.opacity(0.12),
+                        lineWidth: 1
+                    )
+            )
         }
-        .padding(12)
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
     }
 
     @ViewBuilder
@@ -511,5 +547,27 @@ private struct MessageRow: View {
         }
         .buttonStyle(.plain)
         .help(copied ? "Copied" : "Copy message")
+    }
+}
+
+/// Hands window dragging directly to macOS WindowServer (`NSWindow.performDrag(with:)`)
+/// so the cursor stays locked to the grab point when crossing monitors with different scaling.
+private struct WindowDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragNSView {
+        DragNSView()
+    }
+
+    func updateNSView(_ nsView: DragNSView, context: Context) {}
+
+    final class DragNSView: NSView {
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+            true
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
     }
 }

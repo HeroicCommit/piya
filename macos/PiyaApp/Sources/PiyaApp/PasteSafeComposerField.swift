@@ -21,12 +21,18 @@ struct ComposerTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> ComposerNSTextField {
         let field = ComposerNSTextField()
         field.delegate = context.coordinator
-        field.placeholderString = "Ask Piya anything…"
+        field.placeholderAttributedString = NSAttributedString(
+            string: "Ask Piya anything…",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 13.5),
+                .foregroundColor: NSColor.secondaryLabelColor.withAlphaComponent(0.75),
+            ]
+        )
         field.isBordered = false
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = NSFont.preferredFont(forTextStyle: .body)
+        field.font = NSFont.systemFont(ofSize: 13.5)
         field.textColor = .labelColor
         field.stringValue = text
         field.usesSingleLineMode = true
