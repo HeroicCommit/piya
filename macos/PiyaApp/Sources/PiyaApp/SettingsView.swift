@@ -162,6 +162,7 @@ struct SettingsView: View {
 
 private struct GeneralSettingsTab: View {
     @ObservedObject private var updater = UpdateController.shared
+    @ObservedObject private var hotKeys = HotKeyManager.shared
     @State private var version = ""
     @State private var dataDir = ""
     @State private var workspace = ""
@@ -193,23 +194,26 @@ private struct GeneralSettingsTab: View {
                 }
             }
 
+            Section("Appearance") {
+                ChatAppearanceSettings()
+            }
+
             Section("Shortcuts") {
                 LabeledContent("Ask Piya") {
-                    Text("⌃⌘Space")
-                        .foregroundStyle(.secondary)
+                    ShortcutRecorder()
+                }
+                if let err = hotKeys.registrationError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
                 LabeledContent("Voice dictation") {
                     Text("⌃⇧Space")
                         .foregroundStyle(.secondary)
                 }
-                Text("Works when Piya is focused (⌃⇧Space toggles on-device speech dictation). Global hotkey needs Accessibility permission (System Settings → Privacy & Security → Accessibility).")
+                Text("Ask Piya works from any app. ⌃⌘Space is also macOS's Emoji & Symbols shortcut — pick another combination if you use the emoji picker. Voice dictation (hold ⌃⇧Space) works while Piya is focused.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Button("Open Accessibility Settings…") {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
             }
 
             if !status.isEmpty {

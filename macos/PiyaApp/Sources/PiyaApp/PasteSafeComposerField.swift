@@ -8,6 +8,18 @@ struct ComposerTextView: NSViewRepresentable {
     var onSubmit: () -> Void
     var onLargePaste: () -> Void
     var onPasteAttachment: (() -> Bool)? = nil
+    /// Follows Settings → Appearance (chat font + size).
+    var font: NSFont = .systemFont(ofSize: 13.5)
+
+    private static func placeholder(_ font: NSFont) -> NSAttributedString {
+        NSAttributedString(
+            string: "Ask Piya anything…",
+            attributes: [
+                .font: font,
+                .foregroundColor: NSColor.secondaryLabelColor.withAlphaComponent(0.75),
+            ]
+        )
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -21,18 +33,12 @@ struct ComposerTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> ComposerNSTextField {
         let field = ComposerNSTextField()
         field.delegate = context.coordinator
-        field.placeholderAttributedString = NSAttributedString(
-            string: "Ask Piya anything…",
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 13.5),
-                .foregroundColor: NSColor.secondaryLabelColor.withAlphaComponent(0.75),
-            ]
-        )
+        field.placeholderAttributedString = Self.placeholder(font)
         field.isBordered = false
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: 13.5)
+        field.font = font
         field.textColor = .labelColor
         field.stringValue = text
         field.usesSingleLineMode = true
@@ -52,6 +58,11 @@ struct ComposerTextView: NSViewRepresentable {
     }
 
     func updateNSView(_ field: ComposerNSTextField, context: Context) {
+        if field.font != font {
+            field.font = font
+            field.placeholderAttributedString = Self.placeholder(font)
+            field.invalidateIntrinsicContentSize()
+        }
         context.coordinator.onSubmit = onSubmit
         context.coordinator.onLargePaste = onLargePaste
         context.coordinator.onPasteAttachment = onPasteAttachment
@@ -67,7 +78,10 @@ struct ComposerTextView: NSViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ComposerNSTextField, context: Context) -> CGSize? {
-        CGSize(width: proposal.width ?? 240, height: 28)
+        // Report the text's natural line height (not the row height): NSTextField draws
+        // text at the top of its frame, so the surrounding `.frame(height:)` centers it
+        // vertically against the composer buttons.
+        CGSize(width: proposal.width ?? 240, height: ceil(nsView.intrinsicContentSize.height))
     }
 
     final class Coordinator: NSObject, NSTextFieldDelegate {

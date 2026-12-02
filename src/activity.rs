@@ -1407,6 +1407,9 @@ pub(crate) struct ProposedJournalEntry {
     ended_at: Option<i64>,
     #[serde(default)]
     duration_sec: Option<i64>,
+    /// `id`s of the input events this thread was derived from (grounding evidence).
+    #[serde(default)]
+    source_event_ids: Vec<i64>,
 }
 
 const JOURNAL_SYSTEM_PROMPT: &str = "\
@@ -1423,8 +1426,9 @@ CRITICAL RULES:
 4. Keep `project` short (repo, product, domain, or area, e.g. 'Piya', 'jaaspire.com', 'OpenEdX', or '' if general).
 5. Keep `task_summary` crisp and specific (6–16 words, e.g. 'Debugging macOS Vision OCR and window tracking in ActivityObserver').
 6. Put concrete evidence in `details` (1–2 short sentences naming key files, URLs, commands, people, or decisions actually seen). \
-   NEVER invent details not present in the snapshots.
+   NEVER invent details not present in the snapshots. Only name files, paths, URLs, or domains that appear verbatim in the snapshots.
 7. Skip pure idle/lockscreen noise or empty snapshots that have only an app name and zero context.
+8. List in `source_event_ids` the `id` values of the snapshots each thread is based on. Entries citing no real snapshot are discarded.
 
 Return strict JSON:
 {
@@ -1436,7 +1440,8 @@ Return strict JSON:
       \"apps\": [\"App1\", \"App2\"],
       \"started_at\": 1700000000,
       \"ended_at\": 1700000600,
-      \"duration_sec\": 420
+      \"duration_sec\": 420,
+      \"source_event_ids\": [101, 102]
     }
   ]
 }";
@@ -1521,7 +1526,8 @@ pub async fn synthesize_work_journal_if_due(settings: &Settings, force: bool) ->
     ));
     for ev in &rich_events {
         let mut block = format!(
-            "[ts={}..{} dur={}s app=\"{}\"] title=\"{}\" url=\"{}\"",
+            "[id={} ts={}..{} dur={}s app=\"{}\"] title=\"{}\" url=\"{}\"",
+            ev.id,
             ev.started_at,
             ev.ended_at,
             ev.duration_sec.max(1),
@@ -1548,6 +1554,7 @@ pub async fn synthesize_work_journal_if_due(settings: &Settings, force: bool) ->
     let saved = store_journal_entries(
         &conn,
         &parsed.entries,
+        &rich_events,
         batch_min_start,
         batch_max_end,
         batch_total_dur,
@@ -1576,6 +1583,7 @@ fn parse_journal_json(raw: &str) -> JournalSynthesisResponse {
 pub(crate) fn store_journal_entries(
     conn: &Connection,
     entries: &[ProposedJournalEntry],
+    evidence: &[ActivityEvent],
     fallback_start: i64,
     fallback_end: i64,
     fallback_total_dur: i64,
@@ -1585,12 +1593,20 @@ pub(crate) fn store_journal_entries(
     let per_entry_default = (fallback_total_dur / (entries.len().max(1) as i64)).max(10);
 
     for item in entries.iter().take(6) {
-        let task_summary = scrub_text(&item.task_summary, 220).replace('\n', " ");
+        let Some(grounded) = ground_journal_entry(item, evidence) else {
+            tracing::warn!(
+                "journal: discarded ungrounded work thread {:?} (sources {:?})",
+                item.task_summary,
+                item.source_event_ids
+            );
+            continue;
+        };
+        let task_summary = scrub_text(&grounded.task_summary, 220).replace('\n', " ");
         if task_summary.trim().is_empty() {
             continue;
         }
-        let project = scrub_text(&item.project, 80).replace('\n', " ");
-        let details = scrub_text(&item.details, 600).replace('\n', " ");
+        let project = scrub_text(&grounded.project, 80).replace('\n', " ");
+        let details = scrub_text(&grounded.details, 600).replace('\n', " ");
         let start = item
             .started_at
             .filter(|&t| t >= fallback_start - 3600 && t <= fallback_end + 3600)
@@ -1654,6 +1670,133 @@ pub(crate) fn store_journal_entries(
         count += 1;
     }
     Ok(count)
+}
+
+// ---------------------------------------------------------------------------
+// Journal grounding: concrete names in a synthesized thread must appear in its sources
+// ---------------------------------------------------------------------------
+
+/// Journal text after removing claims that its source snapshots do not support.
+#[derive(Debug, PartialEq)]
+struct GroundedJournalText {
+    project: String,
+    task_summary: String,
+    details: String,
+}
+
+/// Checks a proposed work thread against the snapshots it claims to come from.
+///
+/// * Cited `source_event_ids` that match none of the batch → the thread is discarded.
+/// * A file name, path, URL, or domain in `task_summary` that appears nowhere in the batch →
+///   discarded. Names are checked against the whole batch, not only the cited events, because
+///   models often cite a subset; the goal is to catch names never seen on screen at all.
+/// * Unsupported names in `details` drop just that sentence; in `project` they clear it.
+///
+/// With an empty `evidence` slice nothing can be verified and text passes through unchanged.
+fn ground_journal_entry(item: &ProposedJournalEntry, evidence: &[ActivityEvent]) -> Option<GroundedJournalText> {
+    let passthrough = GroundedJournalText {
+        project: item.project.clone(),
+        task_summary: item.task_summary.clone(),
+        details: item.details.clone(),
+    };
+    if evidence.is_empty() {
+        return Some(passthrough);
+    }
+
+    let cites_real_event = item.source_event_ids.iter().any(|id| evidence.iter().any(|e| e.id == *id));
+    if !item.source_event_ids.is_empty() && !cites_real_event {
+        return None;
+    }
+
+    let haystack = evidence
+        .iter()
+        .map(|e| format!("{}\n{}\n{}\n{}", e.app_name, e.window_title, e.url_or_path, e.screen_text))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+    let supported = |text: &str| concrete_tokens(text).iter().all(|t| token_in_evidence(t, &haystack));
+
+    if !supported(&item.task_summary) {
+        return None;
+    }
+    let project = if supported(&item.project) { item.project.clone() } else { String::new() };
+    let details = split_sentences(&item.details)
+        .into_iter()
+        .filter(|s| supported(s))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    Some(GroundedJournalText {
+        project,
+        task_summary: item.task_summary.clone(),
+        details,
+    })
+}
+
+/// File names (`notes.rs`), paths (`src/notes.rs`), URLs, and domains (`jaaspire.com`) —
+/// the specific names a hallucinated journal entry is most likely to invent.
+fn concrete_tokens(text: &str) -> Vec<String> {
+    static FILE_OR_DOMAIN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let file_or_domain =
+        FILE_OR_DOMAIN.get_or_init(|| Regex::new(r"^[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-]+)*\.[A-Za-z][A-Za-z0-9]{0,6}$").unwrap());
+
+    text.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| "()[]{}<>\"'`,;:!?".contains(c)).trim_end_matches('.'))
+        .filter(|w| w.len() >= 4 && w.chars().any(|c| c.is_ascii_alphabetic()))
+        .filter(|w| {
+            let path_like = w.starts_with('/') || w.starts_with("~/") || w.starts_with("./");
+            // `and/or`, `client/server` are words, not paths: a slash only counts with a file at the end.
+            let ends_in_file = w.contains('/') && w.rsplit('/').next().is_some_and(|b| file_or_domain.is_match(b));
+            w.contains("://") || path_like || ends_in_file || file_or_domain.is_match(w)
+        })
+        .map(|w| w.to_string())
+        .collect()
+}
+
+fn token_in_evidence(token: &str, haystack_lower: &str) -> bool {
+    let t = token.to_lowercase();
+    let t = t
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.")
+        .trim_end_matches('/');
+    if t.is_empty() || haystack_lower.contains(t) {
+        return true;
+    }
+    // `src/notes.rs` is supported if `notes.rs` was seen (titles often show only the file name).
+    match t.rsplit('/').next() {
+        Some(base) if base != t && base.contains('.') && base.len() >= 4 => haystack_lower.contains(base),
+        _ => false,
+    }
+}
+
+/// Splits on sentence ends (`. ! ?` + space) and ` · ` joins, keeping punctuation.
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '·' {
+            if !cur.trim().is_empty() {
+                out.push(cur.trim().to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(c);
+            let at_end = matches!(c, '.' | '!' | '?') && chars.get(i + 1).map_or(true, |n| n.is_whitespace());
+            if at_end && !cur.trim().is_empty() {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+        }
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1970,7 +2113,9 @@ mod tests {
                 started_at: Some(t0),
                 ended_at: Some(t0 + 15),
                 duration_sec: Some(20),
+                source_event_ids: vec![],
             }],
+            &rows,
             t0,
             t0 + 15,
             20,
@@ -1986,5 +2131,86 @@ mod tests {
         assert!(search_out.contains("Upgrading Vision OCR"));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn ev(id: i64, title: &str, url: &str, ocr: &str) -> ActivityEvent {
+        ActivityEvent {
+            id,
+            started_at: 0,
+            ended_at: 10,
+            duration_sec: 10,
+            app_name: "Cursor".into(),
+            bundle_id: String::new(),
+            window_title: title.into(),
+            url_or_path: url.into(),
+            capture_mode: "full".into(),
+            screen_text: ocr.into(),
+        }
+    }
+
+    fn proposal(summary: &str, details: &str, project: &str, ids: Vec<i64>) -> ProposedJournalEntry {
+        ProposedJournalEntry {
+            project: project.into(),
+            task_summary: summary.into(),
+            details: details.into(),
+            apps: vec![],
+            started_at: None,
+            ended_at: None,
+            duration_sec: None,
+            source_event_ids: ids,
+        }
+    }
+
+    fn batch() -> Vec<ActivityEvent> {
+        vec![
+            ev(7, "notes.rs — Piya", "/Users/karan/Projects/Piya/src/notes.rs", "pub fn format_index()"),
+            ev(8, "Pricing — jaaspire.com", "https://jaaspire.com/pricing", "Plans and pricing"),
+        ]
+    }
+
+    #[test]
+    fn grounding_keeps_supported_names_and_drops_invented_sentences() {
+        let g = ground_journal_entry(
+            &proposal(
+                "Refactoring notes.rs formatting in Piya",
+                "Edited src/notes.rs format_index. Also deployed api.example.com to production.",
+                "Piya",
+                vec![7],
+            ),
+            &batch(),
+        )
+        .expect("summary names a file that is in its source");
+        assert_eq!(g.task_summary, "Refactoring notes.rs formatting in Piya");
+        assert_eq!(g.details, "Edited src/notes.rs format_index.", "invented domain sentence removed");
+    }
+
+    #[test]
+    fn grounding_discards_summary_with_invented_file_or_fake_ids() {
+        let b = batch();
+        assert!(ground_journal_entry(&proposal("Debugging billing.rs crash", "", "Piya", vec![7]), &b).is_none());
+        assert!(
+            ground_journal_entry(&proposal("Reviewing pricing page", "", "", vec![999]), &b).is_none(),
+            "cited ids that are not in the batch mean the thread is not grounded"
+        );
+        // A name seen anywhere in the batch counts even if the model cited a different event.
+        assert!(ground_journal_entry(&proposal("Editing notes.rs", "", "", vec![8]), &b).is_some());
+    }
+
+    #[test]
+    fn grounding_without_ids_still_checks_names_and_clears_invented_project() {
+        let g = ground_journal_entry(
+            &proposal("Reviewing jaaspire.com pricing plans", "Compared plans on https://jaaspire.com/pricing.", "acme.io", vec![]),
+            &batch(),
+        )
+        .unwrap();
+        assert_eq!(g.project, "", "project domain never seen on screen is cleared");
+        assert_eq!(g.details, "Compared plans on https://jaaspire.com/pricing.");
+    }
+
+    #[test]
+    fn concrete_tokens_ignore_ordinary_words() {
+        let t = concrete_tokens("Fixed and/or client/server issue in v0.5.2 (e.g. 1.5h) for ActivityObserver.swift, see ~/Projects/Piya.");
+        assert_eq!(t, vec!["ActivityObserver.swift".to_string(), "~/Projects/Piya".to_string()]);
+        assert_eq!(split_sentences("One. Two! Three · Four"), vec!["One.", "Two!", "Three", "Four"]);
     }
 }

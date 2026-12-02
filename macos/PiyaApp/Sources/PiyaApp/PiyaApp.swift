@@ -5,6 +5,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         PiyaBackend.bootstrap()
         NSApp.setActivationPolicy(.accessory)
+        // "Ask Piya" shortcut from any app (configurable in Settings → General).
+        Task { @MainActor in HotKeyManager.shared.start() }
         TaskNotificationWatcher.shared.start()
         DueTaskScheduler.shared.start()
         Task { @MainActor in
@@ -101,13 +103,14 @@ private struct ActivitySettingsMenuButton: View {
 struct PiyaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @ObservedObject private var activity = ActivityObserver.shared
+    @ObservedObject private var hotKeys = HotKeyManager.shared
 
     var body: some Scene {
         MenuBarExtra {
             Button("Ask Piya") {
                 HummingbirdPanelController.shared.show()
             }
-            .keyboardShortcut(" ", modifiers: [.control, .command])
+            .keyboardShortcut(hotKeys.toggleShortcut.swiftUIShortcut)
 
             Divider()
 

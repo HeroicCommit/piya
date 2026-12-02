@@ -5,6 +5,10 @@ import UniformTypeIdentifiers
 struct HummingbirdView: View {
     @ObservedObject var model: ChatViewModel
     @State private var isDropTargeted = false
+    /// Held, not observed: scrolling must only re-render the jump buttons, never this view.
+    @State private var scrollJump = ScrollJumpTracker()
+    @AppStorage(ChatAppearance.sizeKey) private var chatFontSize: Double = ChatAppearance.defaultSize
+    @AppStorage(ChatAppearance.styleKey) private var chatFontStyle: String = ChatFontStyle.system.rawValue
 
     var body: some View {
         HStack(spacing: 0) {
@@ -234,6 +238,10 @@ struct HummingbirdView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.scrollTopID)
+                        .background(ScrollOffsetObserver(tracker: scrollJump))
                     ForEach(model.messages) { msg in
                         MessageRow(msg: msg)
                             .id(msg.id)
@@ -255,6 +263,13 @@ struct HummingbirdView: View {
                 .padding(16)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                ScrollJumpButtons(
+                    tracker: scrollJump,
+                    toTop: { scroll(proxy, to: Self.scrollTopID, anchor: .top) },
+                    toBottom: { scroll(proxy, to: Self.scrollBottomID, anchor: .bottom) }
+                )
+            }
             .onChange(of: model.messages.count) { old, new in
                 guard new > old else { return }
                 jumpToBottom(proxy)
@@ -270,6 +285,13 @@ struct HummingbirdView: View {
     }
 
     private static let scrollBottomID = "chat-scroll-bottom"
+    private static let scrollTopID = "chat-scroll-top"
+
+    private func scroll(_ proxy: ScrollViewProxy, to id: String, anchor: UnitPoint) {
+        withAnimation(.easeInOut(duration: 0.3)) {
+            proxy.scrollTo(id, anchor: anchor)
+        }
+    }
 
     /// One-shot scroll — never bind `scrollPosition`, which feedback-loops AttributeGraph.
     private func jumpToBottom(_ proxy: ScrollViewProxy) {
@@ -360,9 +382,10 @@ struct HummingbirdView: View {
                             }
                         },
                         onLargePaste: { model.attachPasteFromClipboard() },
-                        onPasteAttachment: { model.pasteAttachmentFromClipboard() }
+                        onPasteAttachment: { model.pasteAttachmentFromClipboard() },
+                        font: ChatAppearance.nsFont(size: chatFontSize + 0.5, style: chatFontStyle)
                     )
-                    .frame(height: 28)
+                    .frame(minHeight: 28)
                     .onChange(of: model.input) { _, _ in
                         model.absorbLargeInputIfNeeded()
                     }
@@ -551,7 +574,7 @@ private struct MessageRow: View {
 }
 
 /// Hands window dragging directly to macOS WindowServer (`NSWindow.performDrag(with:)`)
-/// so the cursor stays locked to the grab point when crossing monitors with different scaling.
+/// so the window stays anchored to the cursor when crossing displays.
 private struct WindowDragArea: NSViewRepresentable {
     func makeNSView(context: Context) -> DragNSView {
         DragNSView()

@@ -1,10 +1,16 @@
 import AppKit
 import SwiftUI
 
-/// One segment of a chat message: prose or a fenced code block.
+/// One segment of a chat message.
 enum MessageSegment: Identifiable, Equatable {
     case text(String)
     case code(language: String?, code: String)
+    /// ```mermaid block → rendered diagram.
+    case mermaid(String)
+    /// Display equation (`$$…$$`, `\[…\]`, ```math/```latex).
+    case math(String)
+    /// Prose containing inline `\(…\)` math, rendered with KaTeX.
+    case inlineMath(String)
 
     var id: String {
         switch self {
@@ -16,6 +22,12 @@ enum MessageSegment: Identifiable, Equatable {
         case .code(let lang, let code):
             let n = code.utf16.count
             return "c:\(lang ?? ""):\(n):\(code.prefix(32))"
+        case .mermaid(let src):
+            return "m:\(src.utf16.count):\(src.prefix(32))"
+        case .math(let src):
+            return "x:\(src.utf16.count):\(src.prefix(32))"
+        case .inlineMath(let src):
+            return "i:\(src.utf16.count):\(src.prefix(32))"
         }
     }
 }
@@ -45,7 +57,7 @@ enum MessageMarkdown {
         while let fenceStart = remaining.range(of: "```") {
             let before = String(remaining[..<fenceStart.lowerBound])
             if !before.isEmpty {
-                segments.append(.text(before))
+                segments.append(contentsOf: splitMath(before))
             }
 
             remaining = remaining[fenceStart.upperBound...]
@@ -68,7 +80,7 @@ enum MessageMarkdown {
                 if code.hasSuffix("\n") {
                     code.removeLast()
                 }
-                segments.append(.code(language: language, code: code))
+                segments.append(fencedSegment(language: language, code: code))
                 remaining = bodyStart[fenceEnd.upperBound...]
                 if remaining.first == "\n" {
                     remaining = remaining.dropFirst()
@@ -81,12 +93,62 @@ enum MessageMarkdown {
 
         let rest = String(remaining)
         if !rest.isEmpty {
-            segments.append(.text(rest))
+            segments.append(contentsOf: splitMath(rest))
         }
         if segments.isEmpty {
             segments.append(.text(text))
         }
         return segments
+    }
+
+    private static let mathLanguages: Set<String> = ["math", "latex", "tex", "katex"]
+
+    /// Complete fenced blocks: Mermaid and math get rendered; everything else stays code.
+    private static func fencedSegment(language: String?, code: String) -> MessageSegment {
+        let lang = language?.lowercased() ?? ""
+        let body = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        if lang == "mermaid", !body.isEmpty { return .mermaid(body) }
+        if mathLanguages.contains(lang), !body.isEmpty { return .math(body) }
+        return .code(language: language, code: code)
+    }
+
+    /// Pulls display equations (`$$…$$`, `\[…\]`) out of prose. Single `$` is never treated as
+    /// math so prices like "$5 and $10" stay text.
+    static func splitMath(_ text: String) -> [MessageSegment] {
+        var out: [MessageSegment] = []
+        var rest = text[...]
+        while true {
+            let opener: (range: Range<Substring.Index>, close: String)? = {
+                let dollars = rest.range(of: "$$")
+                let bracket = rest.range(of: "\\[")
+                switch (dollars, bracket) {
+                case let (d?, b?): return d.lowerBound <= b.lowerBound ? (d, "$$") : (b, "\\]")
+                case let (d?, nil): return (d, "$$")
+                case let (nil, b?): return (b, "\\]")
+                default: return nil
+                }
+            }()
+            guard let opener,
+                  let close = rest[opener.range.upperBound...].range(of: opener.close)
+            else { break }
+            let inner = rest[opener.range.upperBound..<close.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !inner.isEmpty, inner.utf16.count < 4_000 else { break }
+            appendProse(String(rest[..<opener.range.lowerBound]), to: &out)
+            out.append(.math(inner))
+            rest = rest[close.upperBound...]
+        }
+        appendProse(String(rest), to: &out)
+        return out
+    }
+
+    private static func appendProse(_ text: String, to out: inout [MessageSegment]) {
+        guard !text.isEmpty else { return }
+        if text.contains("\\("), text.contains("\\)") {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { out.append(.inlineMath(trimmed)) }
+        } else {
+            out.append(.text(text))
+        }
     }
 
     static func attributedProse(_ text: String) -> AttributedString {
@@ -191,6 +253,8 @@ struct MessageBubbleContent: View {
     var attachments: [AttachmentItem] = []
     let isUser: Bool
     @State private var expanded = false
+    @AppStorage(ChatAppearance.sizeKey) private var fontSize: Double = ChatAppearance.defaultSize
+    @AppStorage(ChatAppearance.styleKey) private var fontStyle: String = ChatFontStyle.system.rawValue
 
     private var large: Bool { MessageMarkdown.isLarge(text) }
     private var hasText: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -317,7 +381,7 @@ struct MessageBubbleContent: View {
                 case .text(let prose):
                     if !prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(MessageMarkdown.attributedProse(prose))
-                            .font(.body)
+                            .font(ChatAppearance.font(size: fontSize, style: fontStyle))
                             .tint(.accentColor)
                             .environment(\.openURL, OpenURLAction { url in
                                 NSWorkspace.shared.open(url)
@@ -328,6 +392,12 @@ struct MessageBubbleContent: View {
                     }
                 case .code(let language, let code):
                     CodeBlockView(language: language, code: code)
+                case .mermaid(let source):
+                    RichWebBlock(kind: .mermaid, source: source)
+                case .math(let source):
+                    RichWebBlock(kind: .math, source: source)
+                case .inlineMath(let source):
+                    RichWebBlock(kind: .prose, source: source)
                 }
             }
         }
@@ -337,6 +407,7 @@ struct MessageBubbleContent: View {
 struct CodeBlockView: View {
     let language: String?
     let code: String
+    @AppStorage(ChatAppearance.sizeKey) private var fontSize: Double = ChatAppearance.defaultSize
     @State private var copied = false
     @State private var expanded = false
 
@@ -373,7 +444,7 @@ struct CodeBlockView: View {
                     .frame(minHeight: 120, maxHeight: 320)
             } else {
                 Text(isHuge ? MessageMarkdown.preview(code, maxChars: 1_000, maxLines: 20) : code)
-                    .font(.system(.callout, design: .monospaced))
+                    .font(ChatAppearance.codeFont(size: fontSize))
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
                     .padding(.horizontal, 10)

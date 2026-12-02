@@ -125,6 +125,14 @@ if [[ -n "${OLD_LIB:-}" && "$OLD_LIB" != "@rpath/libpiya.dylib" ]]; then
   install_name_tool -change "$OLD_LIB" @rpath/libpiya.dylib "$APP/Contents/MacOS/Piya"
 fi
 
+# Offline Mermaid + KaTeX for rendering chat diagrams and equations (no network at runtime).
+WEB_ASSETS="$ROOT/macos/PiyaApp/WebAssets"
+if [[ ! -f "$WEB_ASSETS/mermaid/mermaid.min.js" || ! -f "$WEB_ASSETS/katex/katex.min.js" ]]; then
+  echo "Missing web assets in $WEB_ASSETS (mermaid/katex)" >&2
+  exit 1
+fi
+ditto "$WEB_ASSETS" "$APP/Contents/Resources/web"
+
 if [[ -f "$ICON_SRC" ]]; then
   cp "$ICON_SRC" "$APP/Contents/Resources/AppIcon.png"
   ICONSET="$STAGE/PiyaSwift.iconset"
@@ -206,4 +214,4 @@ else
 fi
 echo ""
 echo "Menu bar → Ask Piya"
-echo "Shortcut (when Piya is focused): ⌃⌘Space"
+echo "Shortcut (from any app, configurable in Settings): ⌃⌘Space"

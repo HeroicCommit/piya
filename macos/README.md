@@ -30,7 +30,7 @@ Requires Xcode / Swift 5.10+ and Rust toolchain.
 - **MCP Settings…** — System Settings window
 - **Quit Piya**
 
-Shortcut when Piya is focused: **⌃⌘Space**
+Shortcut from any app: **⌃⌘Space** (change it in Settings → General → Shortcuts)
 
 ## Architecture
 

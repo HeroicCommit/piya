@@ -17,7 +17,8 @@ final class HummingbirdPanelController: NSObject, NSWindowDelegate {
     }
 
     func toggle() {
-        if window?.isVisible == true {
+        // Visible but behind another app (global hotkey) → bring it forward instead of hiding.
+        if window?.isVisible == true, window?.isKeyWindow == true, NSApp.isActive {
             hide()
         } else {
             show()
@@ -78,9 +79,7 @@ final class HummingbirdPanelController: NSObject, NSWindowDelegate {
         win.collectionBehavior = [.fullScreenPrimary, .managed]
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
-        // Use WindowServer-managed `NSWindow.performDrag(with:)` via `WindowDragArea`
-        // instead of `isMovableByWindowBackground`, which desyncs cursor position
-        // when dragging across displays with different scale factors.
+        // Dragging goes through `performDrag(with:)` (header + `TitlebarDragView`).
         win.isMovableByWindowBackground = false
         win.isOpaque = false
         win.backgroundColor = .clear
@@ -115,6 +114,7 @@ final class HummingbirdPanelController: NSObject, NSWindowDelegate {
         ])
         win.contentView = backdrop
         self.window = win
+        win.installTitlebarDragView()
     }
 
     private func positionIfNeeded() {
@@ -140,16 +140,12 @@ final class HummingbirdPanelController: NSObject, NSWindowDelegate {
     }
 
     private func registerHotkey() {
-        // ⌃⌘Space — toggle Hummingbird; ⌃⇧Space (hold) — push-to-talk dictation.
+        // Toggle shortcut is a global hotkey (HotKeyManager). ⌃⇧Space (hold) — push-to-talk dictation.
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
             guard let self else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
             if event.type == .keyDown {
-                if flags == [.control, .command], event.charactersIgnoringModifiers == " " {
-                    self.toggle()
-                    return nil
-                }
                 if flags == [.control, .shift], event.keyCode == 49 { // Space
                     if !event.isARepeat {
                         self.model.startHoldToTalk()
@@ -178,6 +174,44 @@ final class HummingbirdPanelController: NSObject, NSWindowDelegate {
 final class HummingbirdWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    /// Native drags from the transparent title-bar strip make AppKit re-place the window
+    /// at a stale per-display position on every display crossing. A `TitlebarDragView`
+    /// behind the traffic lights claims those clicks and uses `performDrag(with:)`
+    /// (same path as the header) instead.
+    func installTitlebarDragView() {
+        guard let titlebar = standardWindowButton(.closeButton)?.superview else { return }
+        let drag = TitlebarDragView(frame: titlebar.bounds)
+        drag.autoresizingMask = [.width, .height]
+        titlebar.addSubview(drag, positioned: .below, relativeTo: nil)
+    }
+}
+
+/// Sits behind the traffic lights in the title bar. Drags go through `performDrag(with:)`;
+/// double-click follows the system "double-click a window's title bar" setting.
+final class TitlebarDragView: NSView {
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // Leave the top few points to the native resize edge.
+        let local = convert(point, from: superview)
+        if local.y > bounds.height - 4 { return nil }
+        return super.hitTest(point)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        if event.clickCount == 2 {
+            switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") ?? "Maximize" {
+            case "Minimize": window.performMiniaturize(nil)
+            case "None": break
+            default: window.performZoom(nil)
+            }
+            return
+        }
+        window.performDrag(with: event)
+    }
 }
 
 /// Never report an intrinsic size — AppKit pins us to the window instead.
